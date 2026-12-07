@@ -81,10 +81,20 @@ Auto-detects schema type from the JSON structure. Use `--type` to override.
 | `candidate-context-accepted` | `search_jobs` with a `candidate_context` returns a `jobs` array. Skipped, not failed, when the provider rejects it, since a provider may gate candidate context behind an auth scope | If jobs array returned |
 | `fit-score-valid` | Each `fit_score` is a number from 0 to 1; reports how many come with `fit_rationale`. Skipped when the provider returns no score | If candidate context accepted |
 | `candidate-context-over-scope-not-rejected` | A field beyond the declared `consent_scope` is dropped, not rejected; reports whether a `fields_ignored` warning came back | If candidate context accepted |
+| `get-job-detail-unknown-job` | `get_job_detail` for a job ID that does not exist answers `job_not_found` with a valid error envelope | If tool declared |
+| `begin-application-unknown-job` | `begin_application` for a job ID that does not exist answers `job_not_found` with a valid error envelope | If tool declared |
 
 The candidate-context checks send two extra `search_jobs` calls. Both carry the same synthetic
 profile (two skills, a number of years, a job title) at `fit_scoring` scope; the second adds a
 placeholder `name`, which needs `application_prefill`. No real candidate data is sent.
+
+The unknown-job checks call with `{provider host}:ojcp-conformance-nonexistent-job`. The spec
+has no separate error code for a job that has been taken down (§ Data Freshness: agents handle
+`job_not_found` for stale IDs), so these checks also cover what an agent sees for a closed job. A
+call refused earlier for authentication, a signature, a mandate or a rate limit is reported as
+skipped. The error envelope is accepted as a JSON-RPC error, an `isError` result or a plain
+result, since the MCP form is still open
+([ojcp-org/ojcp#66](https://github.com/ojcp-org/ojcp/issues/66)).
 
 ## Programmatic API
 
