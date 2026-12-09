@@ -7,6 +7,8 @@ import {
   validateVerificationProof,
   validateVerifierManifest,
   validateToolResponse,
+  evaluateUnknownJobResponse,
+  unknownJobId,
 } from "./index.js";
 
 describe("validateManifest", () => {
@@ -313,5 +315,98 @@ describe("validateToolResponse", () => {
 
   it("throws on invalid tool type", () => {
     expect(() => validateToolResponse("bogus" as any, {})).toThrow("Invalid tool response type");
+  });
+});
+
+describe("unknownJobId", () => {
+  it("uses the provider host in the recommended id form", () => {
+    expect(unknownJobId("https://careers.acme.com/")).toBe(
+      "careers.acme.com:ojcp-conformance-nonexistent-job",
+    );
+  });
+});
+
+describe("evaluateUnknownJobResponse", () => {
+  const envelope = (error_code: string) => ({
+    ojcp_version: "0.3",
+    error_code,
+    message: "No job found",
+  });
+  const rpcError = (code: number, data?: unknown) => ({
+    jsonrpc: "2.0",
+    id: 12,
+    error: { code, message: "error", data },
+  });
+  const toolResult = (payload: unknown, isError?: boolean) => ({
+    jsonrpc: "2.0",
+    id: 12,
+    result: {
+      ...(isError ? { isError } : {}),
+      content: [{ type: "text", text: JSON.stringify(payload) }],
+    },
+  });
+
+  it("passes job_not_found in a JSON-RPC error", () => {
+    const verdict = evaluateUnknownJobResponse(rpcError(-32000, envelope("job_not_found")));
+    expect(verdict.status).toBe("passed");
+  });
+
+  it("passes job_not_found under any JSON-RPC error code", () => {
+    const verdict = evaluateUnknownJobResponse(rpcError(-32602, envelope("job_not_found")));
+    expect(verdict.status).toBe("passed");
+  });
+
+  it("passes job_not_found in an isError tool result", () => {
+    const verdict = evaluateUnknownJobResponse(toolResult(envelope("job_not_found"), true));
+    expect(verdict.status).toBe("passed");
+  });
+
+  it("passes job_not_found in a plain tool result", () => {
+    const verdict = evaluateUnknownJobResponse(toolResult(envelope("job_not_found")));
+    expect(verdict.status).toBe("passed");
+  });
+
+  it("passes job_not_found in structuredContent", () => {
+    const verdict = evaluateUnknownJobResponse({
+      jsonrpc: "2.0",
+      id: 12,
+      result: { isError: true, structuredContent: envelope("job_not_found"), content: [] },
+    });
+    expect(verdict.status).toBe("passed");
+  });
+
+  it("fails a job returned for an ID that does not exist", () => {
+    const verdict = evaluateUnknownJobResponse(toolResult({ job: {} }));
+    expect(verdict).toMatchObject({
+      status: "failed",
+      message: "Returned a result for a job ID that does not exist",
+    });
+  });
+
+  it("fails a different error code", () => {
+    const verdict = evaluateUnknownJobResponse(rpcError(-32000, envelope("invalid_request")));
+    expect(verdict).toMatchObject({
+      status: "failed",
+      message: "Expected job_not_found, got invalid_request",
+    });
+  });
+
+  it("fails a JSON-RPC error without an envelope", () => {
+    expect(evaluateUnknownJobResponse(rpcError(-32000)).status).toBe("failed");
+  });
+
+  it("fails an envelope that does not match the error schema", () => {
+    const verdict = evaluateUnknownJobResponse(rpcError(-32000, { error_code: "job_not_found" }));
+    expect(verdict.status).toBe("failed");
+    expect(verdict.status === "failed" && verdict.errors?.length).toBeTruthy();
+  });
+
+  it("skips a call gated by authentication before the lookup", () => {
+    const verdict = evaluateUnknownJobResponse(rpcError(-32000, envelope("unauthorized")));
+    expect(verdict.status).toBe("skipped");
+  });
+
+  it("fails an empty response", () => {
+    expect(evaluateUnknownJobResponse(null).status).toBe("failed");
   });
 });

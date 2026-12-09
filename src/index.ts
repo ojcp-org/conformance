@@ -290,6 +290,106 @@ function toolError(body: Record<string, unknown> | null): string | null {
   return null;
 }
 
+// ── Unknown job IDs ──
+
+/**
+ * Error codes a provider may legitimately return before it looks the job up — authentication,
+ * signatures, mandates, rate limits. Such a response says nothing about `job_not_found`.
+ */
+const GATING_ERROR_CODES = new Set([
+  "unauthorized",
+  "forbidden",
+  "rate_limited",
+  "agent_signature_missing",
+  "user_mandate_required",
+]);
+
+export type UnknownJobVerdict =
+  | { status: "passed"; message: string }
+  | { status: "failed"; message: string; errors?: ValidationError[] }
+  | { status: "skipped"; message: string };
+
+/**
+ * A job ID no provider issues, in the RECOMMENDED `{provider_domain}:{internal_id}` form so a
+ * provider that parses IDs reaches its lookup instead of rejecting the format.
+ */
+export function unknownJobId(baseUrl: string): string {
+  return `${new URL(baseUrl).host}:ojcp-conformance-nonexistent-job`;
+}
+
+/** Parses the payload of a tool result: `structuredContent`, else the first text block as JSON. */
+function toolResultPayload(result: Record<string, unknown>): Record<string, unknown> | null {
+  if (result.structuredContent && typeof result.structuredContent === "object") {
+    return result.structuredContent as Record<string, unknown>;
+  }
+  try {
+    const text = (result.content as Array<{ text?: string }> | undefined)?.[0]?.text ?? "";
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Finds the OJCP error envelope in a `tools/call` response. Providers carry it three ways today:
+ * in a JSON-RPC error's `data`, in an `isError` tool result, or in a plain tool result. Which one
+ * the spec should require is open (ojcp-org/ojcp#66), so all three are accepted here.
+ * Returns undefined when the response carries no error at all.
+ */
+function findErrorEnvelope(
+  body: Record<string, unknown>,
+): { envelope: Record<string, unknown> | null } | undefined {
+  const error = body.error as { data?: unknown } | undefined;
+  if (error) {
+    const data = error.data && typeof error.data === "object" ? error.data : null;
+    return { envelope: data as Record<string, unknown> | null };
+  }
+  const result = body.result as Record<string, unknown> | undefined;
+  if (!result) return undefined;
+  const payload = toolResultPayload(result);
+  if (result.isError) return { envelope: payload };
+  if (payload && typeof payload.error_code === "string") return { envelope: payload };
+  return undefined;
+}
+
+/**
+ * Judges a `get_job_detail` or `begin_application` response for a job ID that does not exist.
+ * The spec requires `job_not_found` for a nonexistent or invisible job (§ Search Visibility,
+ * § get_job_detail, § begin_application). It has no separate code for a job that has been taken
+ * down (§ Data Freshness), so agents see this for a closed job too.
+ */
+export function evaluateUnknownJobResponse(
+  body: Record<string, unknown> | null,
+): UnknownJobVerdict {
+  if (!body) return { status: "failed", message: "Empty response" };
+
+  const found = findErrorEnvelope(body);
+  if (!found) {
+    return { status: "failed", message: "Returned a result for a job ID that does not exist" };
+  }
+
+  const code =
+    typeof found.envelope?.error_code === "string" ? found.envelope.error_code : undefined;
+  if (code && GATING_ERROR_CODES.has(code)) {
+    return { status: "skipped", message: `Call was gated before job lookup (${code})` };
+  }
+  if (!found.envelope) {
+    return { status: "failed", message: "Error carries no OJCP error envelope" };
+  }
+  if (code !== "job_not_found") {
+    return { status: "failed", message: `Expected job_not_found, got ${code ?? "no error_code"}` };
+  }
+  const v = validateToolResponse("error", found.envelope);
+  return v.valid
+    ? { status: "passed", message: "job_not_found" }
+    : {
+        status: "failed",
+        message: "Error envelope does not match the error schema",
+        errors: v.errors ?? undefined,
+      };
+}
+
 /** Reads `jobs[0].ojcp_id` out of an unvalidated search_jobs payload. */
 function firstJobId(payload: Record<string, unknown> | null): string | null {
   const jobs = payload?.jobs;
@@ -587,6 +687,28 @@ export async function runConformanceSuite(baseUrl: string): Promise<ConformanceR
       } catch (err) {
         fail("candidate-context-over-scope-not-rejected", (err as Error).message);
       }
+    }
+  }
+
+  // ── 9. Unknown job IDs answer job_not_found ──
+  const missingJobId = unknownJobId(baseUrl);
+  const unknownJobChecks = [
+    [12, "get_job_detail", "get-job-detail-unknown-job"],
+    [14, "begin_application", "begin-application-unknown-job"],
+  ] as const;
+  for (const [id, tool, test] of unknownJobChecks) {
+    if (!session || !tools?.includes(tool)) continue;
+    try {
+      const body = await session.call(id, "tools/call", {
+        name: tool,
+        arguments: { job_id: missingJobId },
+      });
+      const verdict = evaluateUnknownJobResponse(body);
+      if (verdict.status === "passed") pass(test, verdict.message);
+      else if (verdict.status === "skipped") skip(test, verdict.message);
+      else fail(test, verdict.message, verdict.errors);
+    } catch (err) {
+      fail(test, (err as Error).message);
     }
   }
 
